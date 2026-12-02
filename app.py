@@ -1,8 +1,11 @@
 import datetime
+import hashlib
 import io
+import json
 import os
 import re
 from pathlib import Path
+from urllib import request
 from urllib.parse import quote
 import numpy as np
 import pandas as pd
@@ -181,6 +184,201 @@ RELATIONSHIPS = [
 
 OH = Namespace("https://w3id.org/openheal-tea/ontology#")
 RES = Namespace("https://w3id.org/openheal-tea/resource/")
+
+
+# ---------------------------------------------------------------------------
+# File Fingerprinting & Reactive Data Loaders
+# ---------------------------------------------------------------------------
+def get_files_signature(base_dir: str) -> tuple:
+    """Returns a tuple of (filename, mtime_ns, size) for all .xlsx and .md files so cache auto-invalidates on disk changes."""
+    base_path = Path(base_dir)
+    sig = []
+    for meta in ENTITY_CONFIG.values():
+        for fname in (meta["xlsx"], meta["md"]):
+            fpath = base_path / fname
+            if fpath.exists():
+                stat = fpath.stat()
+                sig.append((fname, stat.st_mtime_ns, stat.st_size))
+            else:
+                sig.append((fname, None, None))
+    return tuple(sig)
+
+
+def synthesize_markdown_from_codebook(entity_key: str, meta: dict, sheets: dict) -> str:
+    """Builds structured Markdown documentation from the Excel codebook tab when no .md file is present."""
+    data_df = sheets.get(meta["data_sheet"], pd.DataFrame())
+    cb_df = sheets.get(meta["codebook_sheet"], pd.DataFrame()) if meta["codebook_sheet"] else pd.DataFrame()
+
+    lines = [
+        f"# Tabela `{entity_key}`",
+        "",
+        f"*{meta['subtitle']}* — Documentação gerada automaticamente a partir da aba `codebook` de `{meta['xlsx']}`.",
+        "",
+        "## Desenho e Chaves",
+        f"- **Registros (linhas):** {len(data_df)}",
+        f"- **Colunas:** {len(data_df.columns)}",
+        f"- **Chave Primária (PK):** `{', '.join(meta['pk'])}`",
+        f"- **Chaves Estrangeiras (FK):** `{', '.join(meta['fk']) if meta['fk'] else 'Nenhuma'}`",
+        "",
+    ]
+
+    if not cb_df.empty:
+        notes_rows = cb_df[cb_df.iloc[:, 0].astype(str).str.lower() == "notes"]
+        clean_cb = cb_df[
+            cb_df.iloc[:, 0].notna()
+            & (cb_df.iloc[:, 0].astype(str).str.lower() != "notes")
+        ].copy()
+
+        lines.append("## Codebook")
+        lines.append("")
+        lines.append(clean_cb.to_markdown(index=False))
+        lines.append("")
+
+        if not notes_rows.empty:
+            lines.append("## Notas do Codebook")
+            for _, r in notes_rows.iterrows():
+                note_vals = [str(v) for v in r.iloc[1:].dropna() if str(v).strip()]
+                for nv in note_vals:
+                    lines.append(f"- {nv}")
+
+    return "\n".join(lines)
+
+
+@st.cache_data
+def load_all_datasets(base_dir: str, files_signature: tuple):
+    """Loads all Excel sheets, codebooks, and Markdown files; automatically refreshes when files_signature changes."""
+    base_path = Path(base_dir)
+    loaded = {}
+
+    for entity_key, meta in ENTITY_CONFIG.items():
+        xlsx_path = base_path / meta["xlsx"]
+        md_path = base_path / meta["md"]
+
+        sheets = {}
+        if xlsx_path.exists():
+            xls = pd.ExcelFile(xlsx_path)
+            for sheet_name in xls.sheet_names:
+                sheets[sheet_name] = pd.read_excel(xlsx_path, sheet_name=sheet_name)
+
+        if md_path.exists():
+            md_text = md_path.read_text(encoding="utf-8")
+        else:
+            md_text = synthesize_markdown_from_codebook(entity_key, meta, sheets)
+
+        loaded[entity_key] = {
+            "meta": meta,
+            "sheets": sheets,
+            "md_text": md_text,
+            "xlsx_exists": xlsx_path.exists(),
+            "md_exists": md_path.exists(),
+        }
+
+    return loaded
+
+
+def build_node_label(entity_key: str, entity_bundle: dict, show_all_cols: bool = False) -> str:
+    """Formats a clean UML/ER-style text label for each graph node."""
+    meta = entity_bundle["meta"]
+    sheets = entity_bundle["sheets"]
+    df = sheets.get(meta["data_sheet"], pd.DataFrame())
+
+    n_rows, n_cols = df.shape if not df.empty else (0, 0)
+    header = f"📋 {entity_key}\n({n_rows} rows × {n_cols} cols)\n" + "─" * 24
+
+    pk_set = set(meta["pk"])
+    fk_set = set(meta["fk"])
+
+    col_lines = []
+    cols = list(df.columns)
+    display_cols = cols if show_all_cols else cols[:8]
+
+    for col in display_cols:
+        dtype_short = str(df[col].dtype)
+        if "int" in dtype_short:
+            dtype_short = "int"
+        elif "float" in dtype_short:
+            dtype_short = "float"
+        elif "object" in dtype_short:
+            dtype_short = "str"
+
+        if col in pk_set and col in fk_set:
+            badge = "🔑🔗 PK,FK "
+        elif col in pk_set:
+            badge = "🔑 PK "
+        elif col in fk_set:
+            badge = "🔗 FK "
+        else:
+            badge = "   • "
+
+        col_lines.append(f"{badge}{col} ({dtype_short})")
+
+    if not show_all_cols and len(cols) > 8:
+        col_lines.append(f"   ... +{len(cols) - 8} more columns")
+
+    return header + "\n" + "\n".join(col_lines)
+
+
+def compute_referential_integrity(loaded_data: dict) -> pd.DataFrame:
+    """Verifies join consistency across primary and foreign keys in the actual .xlsx files."""
+    checks = []
+
+    p_df = loaded_data["01_participants"]["sheets"].get("data", pd.DataFrame())
+    m_df = loaded_data["03_matches"]["sheets"].get("data", pd.DataFrame())
+    km_df = loaded_data["04_kinematics_match"]["sheets"].get("data", pd.DataFrame())
+    kw_df = loaded_data["05_kinematics_window"]["sheets"].get("data", pd.DataFrame())
+    sus_df = loaded_data["09_sus"]["sheets"].get("data", pd.DataFrame())
+
+    if not p_df.empty and not m_df.empty:
+        p_ids = set(p_df["id_study"])
+        m_ids = set(m_df["id_study"])
+        checks.append({
+            "Relationship": "01_participants → 03_matches",
+            "Join Key": "id_study",
+            "Parent Unique Keys": len(p_ids),
+            "Child Unique Keys": len(m_ids),
+            "Orphan Child Keys": len(m_ids - p_ids),
+            "Status": "✅ Valid" if len(m_ids - p_ids) == 0 else "⚠️ Orphan keys found",
+        })
+
+    if not p_df.empty and not sus_df.empty:
+        p_ids = set(p_df["id_study"])
+        s_ids = set(sus_df["id_study"])
+        checks.append({
+            "Relationship": "01_participants → 09_sus",
+            "Join Key": "id_study",
+            "Parent Unique Keys": len(p_ids),
+            "Child Unique Keys": len(s_ids),
+            "Orphan Child Keys": len(s_ids - p_ids),
+            "Status": "✅ Valid (1:1 Complete)" if p_ids == s_ids else "⚠️ Mismatch",
+        })
+
+    if not m_df.empty and not km_df.empty:
+        m_ids = set(m_df["id_match"])
+        km_ids = set(km_df["id_match"])
+        checks.append({
+            "Relationship": "03_matches → 04_kinematics_match",
+            "Join Key": "id_match",
+            "Parent Unique Keys": len(m_ids),
+            "Child Unique Keys": len(km_ids),
+            "Orphan Child Keys": len(km_ids - m_ids),
+            "Status": "✅ Valid (1:1 Complete)" if m_ids == km_ids else "⚠️ Mismatch",
+        })
+
+    if not km_df.empty and not kw_df.empty:
+        km_ids = set(km_df["id_match"])
+        kw_ids = set(kw_df["id_match"])
+        windows_per_match = kw_df.groupby("id_match")["window"].nunique()
+        all_six = (windows_per_match == 6).all()
+        checks.append({
+            "Relationship": "04_kinematics_match → 05_kinematics_window",
+            "Join Key": "id_match",
+            "Parent Unique Keys": len(km_ids),
+            "Child Unique Keys": len(kw_ids),
+            "Orphan Child Keys": len(kw_ids - km_ids),
+            "Status": "✅ Valid (6 windows/match)" if (km_ids == kw_ids and all_six) else "⚠️ Mismatch",
+        })
+
+    return pd.DataFrame(checks)
 
 
 # ---------------------------------------------------------------------------
@@ -979,204 +1177,6 @@ WHERE {{
     return insight, sparql, df.head(50), fig
 
 
-# ---------------------------------------------------------------------------
-# File Fingerprinting & Reactive Data Loaders
-# ---------------------------------------------------------------------------
-def get_files_signature(base_dir: str) -> tuple:
-    """Returns a tuple of (filename, mtime_ns, size) for all .xlsx and .md files so cache auto-invalidates on disk changes."""
-    base_path = Path(base_dir)
-    sig = []
-    for meta in ENTITY_CONFIG.values():
-        for fname in (meta["xlsx"], meta["md"]):
-            fpath = base_path / fname
-            if fpath.exists():
-                stat = fpath.stat()
-                sig.append((fname, stat.st_mtime_ns, stat.st_size))
-            else:
-                sig.append((fname, None, None))
-    return tuple(sig)
-
-
-@st.cache_data
-def load_all_datasets(base_dir: str, files_signature: tuple):
-    """Loads all Excel sheets, codebooks, and Markdown files; automatically refreshes when files_signature changes."""
-    base_path = Path(base_dir)
-    loaded = {}
-
-    for entity_key, meta in ENTITY_CONFIG.items():
-        xlsx_path = base_path / meta["xlsx"]
-        md_path = base_path / meta["md"]
-
-        sheets = {}
-        if xlsx_path.exists():
-            xls = pd.ExcelFile(xlsx_path)
-            for sheet_name in xls.sheet_names:
-                sheets[sheet_name] = pd.read_excel(xlsx_path, sheet_name=sheet_name)
-
-        if md_path.exists():
-            md_text = md_path.read_text(encoding="utf-8")
-        else:
-            md_text = synthesize_markdown_from_codebook(entity_key, meta, sheets)
-
-        loaded[entity_key] = {
-            "meta": meta,
-            "sheets": sheets,
-            "md_text": md_text,
-            "xlsx_exists": xlsx_path.exists(),
-            "md_exists": md_path.exists(),
-        }
-
-    return loaded
-
-
-def synthesize_markdown_from_codebook(entity_key: str, meta: dict, sheets: dict) -> str:
-    """Builds structured Markdown documentation from the Excel codebook tab when no .md file is present."""
-    data_df = sheets.get(meta["data_sheet"], pd.DataFrame())
-    cb_df = sheets.get(meta["codebook_sheet"], pd.DataFrame()) if meta["codebook_sheet"] else pd.DataFrame()
-
-    lines = [
-        f"# Tabela `{entity_key}`",
-        "",
-        f"*{meta['subtitle']}* — Documentação gerada automaticamente a partir da aba `codebook` de `{meta['xlsx']}`.",
-        "",
-        "## Desenho e Chaves",
-        f"- **Registros (linhas):** {len(data_df)}",
-        f"- **Colunas:** {len(data_df.columns)}",
-        f"- **Chave Primária (PK):** `{', '.join(meta['pk'])}`",
-        f"- **Chaves Estrangeiras (FK):** `{', '.join(meta['fk']) if meta['fk'] else 'Nenhuma'}`",
-        "",
-    ]
-
-    if not cb_df.empty:
-        notes_rows = cb_df[cb_df.iloc[:, 0].astype(str).str.lower() == "notes"]
-        clean_cb = cb_df[
-            cb_df.iloc[:, 0].notna()
-            & (cb_df.iloc[:, 0].astype(str).str.lower() != "notes")
-        ].copy()
-
-        lines.append("## Codebook")
-        lines.append("")
-        lines.append(clean_cb.to_markdown(index=False))
-        lines.append("")
-
-        if not notes_rows.empty:
-            lines.append("## Notas do Codebook")
-            for _, r in notes_rows.iterrows():
-                note_vals = [str(v) for v in r.iloc[1:].dropna() if str(v).strip()]
-                for nv in note_vals:
-                    lines.append(f"- {nv}")
-
-    return "\n".join(lines)
-
-
-def build_node_label(entity_key: str, entity_bundle: dict, show_all_cols: bool = False) -> str:
-    """Formats a clean UML/ER-style text label for each graph node."""
-    meta = entity_bundle["meta"]
-    sheets = entity_bundle["sheets"]
-    df = sheets.get(meta["data_sheet"], pd.DataFrame())
-
-    n_rows, n_cols = df.shape if not df.empty else (0, 0)
-    header = f"📋 {entity_key}\n({n_rows} rows × {n_cols} cols)\n" + "─" * 24
-
-    pk_set = set(meta["pk"])
-    fk_set = set(meta["fk"])
-
-    col_lines = []
-    cols = list(df.columns)
-    display_cols = cols if show_all_cols else cols[:8]
-
-    for col in display_cols:
-        dtype_short = str(df[col].dtype)
-        if "int" in dtype_short:
-            dtype_short = "int"
-        elif "float" in dtype_short:
-            dtype_short = "float"
-        elif "object" in dtype_short:
-            dtype_short = "str"
-
-        if col in pk_set and col in fk_set:
-            badge = "🔑🔗 PK,FK "
-        elif col in pk_set:
-            badge = "🔑 PK "
-        elif col in fk_set:
-            badge = "🔗 FK "
-        else:
-            badge = "   • "
-
-        col_lines.append(f"{badge}{col} ({dtype_short})")
-
-    if not show_all_cols and len(cols) > 8:
-        col_lines.append(f"   ... +{len(cols) - 8} more columns")
-
-    return header + "\n" + "\n".join(col_lines)
-
-
-def compute_referential_integrity(loaded_data: dict) -> pd.DataFrame:
-    """Verifies join consistency across primary and foreign keys in the actual .xlsx files."""
-    checks = []
-
-    p_df = loaded_data["01_participants"]["sheets"].get("data", pd.DataFrame())
-    m_df = loaded_data["03_matches"]["sheets"].get("data", pd.DataFrame())
-    km_df = loaded_data["04_kinematics_match"]["sheets"].get("data", pd.DataFrame())
-    kw_df = loaded_data["05_kinematics_window"]["sheets"].get("data", pd.DataFrame())
-    sus_df = loaded_data["09_sus"]["sheets"].get("data", pd.DataFrame())
-
-    if not p_df.empty and not m_df.empty:
-        p_ids = set(p_df["id_study"])
-        m_ids = set(m_df["id_study"])
-        checks.append({
-            "Relationship": "01_participants → 03_matches",
-            "Join Key": "id_study",
-            "Parent Unique Keys": len(p_ids),
-            "Child Unique Keys": len(m_ids),
-            "Orphan Child Keys": len(m_ids - p_ids),
-            "Status": "✅ Valid" if len(m_ids - p_ids) == 0 else "⚠️ Orphan keys found",
-        })
-
-    if not p_df.empty and not sus_df.empty:
-        p_ids = set(p_df["id_study"])
-        s_ids = set(sus_df["id_study"])
-        checks.append({
-            "Relationship": "01_participants → 09_sus",
-            "Join Key": "id_study",
-            "Parent Unique Keys": len(p_ids),
-            "Child Unique Keys": len(s_ids),
-            "Orphan Child Keys": len(s_ids - p_ids),
-            "Status": "✅ Valid (1:1 Complete)" if p_ids == s_ids else "⚠️ Mismatch",
-        })
-
-    if not m_df.empty and not km_df.empty:
-        m_ids = set(m_df["id_match"])
-        km_ids = set(km_df["id_match"])
-        checks.append({
-            "Relationship": "03_matches → 04_kinematics_match",
-            "Join Key": "id_match",
-            "Parent Unique Keys": len(m_ids),
-            "Child Unique Keys": len(km_ids),
-            "Orphan Child Keys": len(km_ids - m_ids),
-            "Status": "✅ Valid (1:1 Complete)" if m_ids == km_ids else "⚠️ Mismatch",
-        })
-
-    if not km_df.empty and not kw_df.empty:
-        km_ids = set(km_df["id_match"])
-        kw_ids = set(kw_df["id_match"])
-        windows_per_match = kw_df.groupby("id_match")["window"].nunique()
-        all_six = (windows_per_match == 6).all()
-        checks.append({
-            "Relationship": "04_kinematics_match → 05_kinematics_window",
-            "Join Key": "id_match",
-            "Parent Unique Keys": len(km_ids),
-            "Child Unique Keys": len(kw_ids),
-            "Orphan Child Keys": len(kw_ids - km_ids),
-            "Status": "✅ Valid (6 windows/match)" if (km_ids == kw_ids and all_six) else "⚠️ Mismatch",
-        })
-
-    return pd.DataFrame(checks)
-
-
-# ---------------------------------------------------------------------------
-# FAIR Knowledge Graph Panel (with Schema/Ontology Plot & NL Query Studio)
-# ---------------------------------------------------------------------------
 def render_fair_kg_modal_or_section(data_dir: str, loaded_data: dict):
     """Renders FAIR KG conversion options, execution button, schema plot button, NL query studio, and downloads."""
     st.markdown("---")
@@ -1239,7 +1239,7 @@ def render_fair_kg_modal_or_section(data_dir: str, loaded_data: dict):
             st.session_state["fair_kg_stats"] = kg_stats
 
     if show_schema_clicked:
-        st.session_state["show_kg_schema_viewer"] = not st.session_state.get("show_kg_schema_viewer", False) if False else True
+        st.session_state["show_kg_schema_viewer"] = True
 
     if ask_nl_clicked:
         st.session_state["show_kg_nl_studio"] = True
@@ -1395,7 +1395,7 @@ def render_fair_kg_modal_or_section(data_dir: str, loaded_data: dict):
             "⬇️ Download N-Triples (.nt)",
             data=nt_str.encode("utf-8"),
             file_name="openheal_tea_fair_kg.nt",
-            mime="application/n-triples",
+            mime="text/n-triples",
             use_container_width=True,
         )
         if dl4.button("💾 Save .ttl to Dataset Dir", use_container_width=True):
@@ -1686,7 +1686,7 @@ def answer_natural_language_query(query: str, df: pd.DataFrame):
 def generate_auto_insights_cards(entity_key: str, df: pd.DataFrame) -> list[dict]:
     """Automatically discovers top statistical patterns & charts (like Google Sheets 'Analyze Data' feed)."""
     cards = []
-    _, cat_cols, num_cols = classify_columns(df)
+    _, _, num_cols = classify_columns(df)
 
     if "group" in df.columns and df["group"].nunique() == 2 and len(num_cols) > 0:
         priority_outcomes = [
@@ -1702,7 +1702,7 @@ def generate_auto_insights_cards(entity_key: str, df: pd.DataFrame) -> list[dict
         groups = sorted(clean["group"].unique())
         g1 = clean[clean["group"] == groups[0]][target_col]
         g2 = clean[clean["group"] == groups[1]][target_col]
-        t_stat, p_val = stats.ttest_ind(g1, g2, equal_var=False)
+        _, p_val = stats.ttest_ind(g1, g2, equal_var=False)
 
         fig = px.box(
             clean,
@@ -1795,6 +1795,712 @@ def generate_auto_insights_cards(entity_key: str, df: pd.DataFrame) -> list[dict
 
 
 # ---------------------------------------------------------------------------
+# Relational LLM Query Planner & Multi-Table Join Engine
+# ---------------------------------------------------------------------------
+def _default_sheet_for_df_dict(sheets: dict[str, pd.DataFrame], preferred: str | None = None) -> str:
+    if preferred and preferred in sheets:
+        return preferred
+    if "data" in sheets:
+        return "data"
+    if "table1" in sheets:
+        return "table1"
+    return next(iter(sheets.keys()))
+
+
+def _load_extra_relational_tables(extra_paths_raw: str, uploaded_files) -> dict[str, dict[str, pd.DataFrame]]:
+    extra: dict[str, dict[str, pd.DataFrame]] = {}
+    for raw_line in (extra_paths_raw or "").splitlines():
+        item = raw_line.strip().strip('"').strip("'")
+        if not item:
+            continue
+        p = Path(item)
+        if not p.exists():
+            continue
+        if p.suffix.lower() in (".xlsx", ".xls"):
+            xls = pd.ExcelFile(p)
+            extra[p.stem] = {s: pd.read_excel(p, sheet_name=s) for s in xls.sheet_names}
+        elif p.suffix.lower() == ".csv":
+            extra[p.stem] = {"data": pd.read_csv(p)}
+
+    for uf in uploaded_files or []:
+        stem = Path(uf.name).stem
+        suffix = Path(uf.name).suffix.lower()
+        if suffix in (".xlsx", ".xls"):
+            xls = pd.ExcelFile(uf)
+            extra[stem] = {s: pd.read_excel(uf, sheet_name=s) for s in xls.sheet_names}
+        elif suffix == ".csv":
+            extra[stem] = {"data": pd.read_csv(uf)}
+
+    return extra
+
+
+def _execute_relational_joins(
+    all_tables: dict[str, dict[str, pd.DataFrame]],
+    base_table: str,
+    join_rules: list[dict],
+) -> tuple[pd.DataFrame, list[str]]:
+    logs: list[str] = []
+    if base_table not in all_tables:
+        return pd.DataFrame(), ["Selected base table is not available."]
+
+    pref_base = ENTITY_CONFIG.get(base_table, {}).get("data_sheet")
+    base_sheet = _default_sheet_for_df_dict(all_tables[base_table], pref_base)
+    df = all_tables[base_table][base_sheet].copy()
+    logs.append(f"Base table: `{base_table}` (`{base_sheet}`) — {len(df):,} rows × {len(df.columns)} cols.")
+
+    for rule in join_rules:
+        if not rule.get("enabled", True):
+            continue
+        right_t = rule.get("right_table")
+        l_key = rule.get("left_key")
+        r_key = rule.get("right_key")
+        how = rule.get("how", "left")
+
+        if right_t not in all_tables or not l_key or not r_key:
+            continue
+
+        pref_r = ENTITY_CONFIG.get(right_t, {}).get("data_sheet")
+        r_sheet = _default_sheet_for_df_dict(all_tables[right_t], pref_r)
+        r_df = all_tables[right_t][r_sheet].copy()
+
+        if l_key not in df.columns or r_key not in r_df.columns:
+            logs.append(f"Skipped join with `{right_t}`: key `{l_key}` or `{r_key}` not present.")
+            continue
+
+        r_dedup = r_df.drop_duplicates(subset=[r_key])
+        overlap = [c for c in r_dedup.columns if c in df.columns and c != r_key]
+        before_rows = len(df)
+        df = pd.merge(
+            df,
+            r_dedup,
+            left_on=l_key,
+            right_on=r_key,
+            how=how,
+            suffixes=("", f"_{right_t}"),
+        )
+        null_right = int(df[r_key].isna().sum()) if r_key in df.columns else 0
+        logs.append(
+            f"Joined `{right_t}` (`{how}` on `{base_table}.{l_key} = {right_t}.{r_key}`): "
+            f"{before_rows:,} → {len(df):,} rows | null right keys: {null_right}"
+            + (f" | suffixed overlaps: {overlap}" if overlap else "")
+        )
+
+    return df, logs
+
+
+def _call_ollama_json(system_prompt: str, user_prompt: str, url: str, model: str) -> str:
+    endpoint = f"{url.rstrip('/')}/api/chat"
+    payload = {
+        "model": model,
+        "stream": False,
+        "format": "json",
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+        "options": {"temperature": 0.0},
+    }
+    req = request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with request.urlopen(req, timeout=20) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    return raw.get("message", {}).get("content", "")
+
+
+def _call_hf_router_json(system_prompt: str, user_prompt: str, model: str, token: str) -> str:
+    if not token:
+        raise ValueError("Hugging Face token (`HF_TOKEN`) is empty.")
+    endpoint = "https://router.huggingface.co/v1/chat/completions"
+    payload = {
+        "model": model,
+        "temperature": 0.0,
+        "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    req = request.Request(
+        endpoint,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+    with request.urlopen(req, timeout=25) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    return raw["choices"][0]["message"]["content"]
+
+
+def _parse_json_safely(raw_text: str) -> dict:
+    cleaned = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, flags=re.DOTALL)
+    if fence:
+        cleaned = fence.group(1)
+    else:
+        braces = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if braces:
+            cleaned = braces.group(0)
+    return json.loads(cleaned)
+
+
+def _fallback_relational_plan(query: str, df: pd.DataFrame) -> dict:
+    q = query.strip().lower()
+    cols = list(df.columns)
+    num_cols = [c for c in cols if pd.api.types.is_numeric_dtype(df[c]) and c not in ("id_study", "id_match")]
+    cat_cols = [c for c in cols if c not in num_cols and c not in ("id_study", "id_match")]
+    for special in ("match_number", "day", "window"):
+        if special in cols and special not in cat_cols:
+            cat_cols.append(special)
+
+    pos_matches = []
+    for c in sorted(cols, key=len, reverse=True):
+        m = re.search(rf"\b{re.escape(c.lower())}\b", q)
+        if m:
+            pos_matches.append((m.start(), c))
+    pos_matches.sort(key=lambda x: x[0])
+    mentioned = [c for _, c in pos_matches]
+
+    filters = []
+    if "all days" not in q and "both days" not in q:
+        d_m = re.search(r"\bday\s*[-_:=]?\s*(\d+)\b", q)
+        if d_m and "day" in cols:
+            filters.append({"column": "day", "op": "==", "value": int(d_m.group(1))})
+
+    m_block = re.search(r"\bmatch(?:_number|\s*number|\s*num|\s*#)?s?\s*[:=]?\s*([1-9](?:\s*(?:,|and|&|/|-)\s*[1-9])*)\b", q)
+    if m_block and "match_number" in cols:
+        raw_nums = m_block.group(1)
+        rng = re.match(r"^\s*([1-9])\s*-\s*([1-9])\s*$", raw_nums)
+        if rng:
+            lo, hi = int(rng.group(1)), int(rng.group(2))
+            vals = list(range(min(lo, hi), max(lo, hi) + 1))
+        else:
+            vals = [int(x) for x in re.findall(r"[1-9]", raw_nums)]
+        if vals:
+            filters.append({"column": "match_number", "op": "in", "value": vals})
+
+    m_nums = [c for c in mentioned if c in num_cols]
+    m_cats = [c for c in mentioned if c in cat_cols]
+
+    chart_type = "auto"
+    for ct in ("scatter", "violin", "box", "bar", "line", "histogram"):
+        if re.search(rf"\b{ct}\b", q):
+            chart_type = ct
+            break
+
+    is_corr = chart_type == "scatter" or any(k in q for k in ("correlat", "scatter", " vs ", "versus", "against"))
+    metric = m_nums[0] if m_nums else ("hit_rate" if "hit_rate" in num_cols else (num_cols[0] if num_cols else None))
+    secondary_metric = m_nums[1] if (is_corr and len(m_nums) >= 2) else None
+
+    group_by = []
+    if not is_corr:
+        for c in m_cats:
+            if c not in group_by:
+                group_by.append(c)
+        if not group_by and metric:
+            if metric == "hit_rate" and "match_number" in cat_cols:
+                if "group" in cat_cols:
+                    group_by.append("group")
+                group_by.append("match_number")
+            elif "group" in cat_cols and metric != "age":
+                group_by.append("group")
+
+    if chart_type == "auto":
+        if is_corr and secondary_metric:
+            chart_type = "scatter"
+        elif metric and group_by:
+            chart_type = "box"
+        elif metric:
+            chart_type = "histogram"
+        elif m_cats:
+            chart_type = "bar"
+        else:
+            chart_type = "table"
+
+    return {
+        "filters": filters,
+        "group_by": group_by[:2],
+        "metric": metric,
+        "secondary_metric": secondary_metric,
+        "agg": "mean",
+        "chart_type": chart_type,
+        "test_groups": "group" in group_by or ("group" in cols and not group_by),
+        "explanation": "Planned via deterministic schema matcher.",
+    }
+
+
+def plan_relational_query(
+    query: str,
+    df: pd.DataFrame,
+    provider: str,
+    ollama_url: str,
+    ollama_model: str,
+    hf_model: str,
+    hf_token: str,
+) -> tuple[dict, str]:
+    cols_meta = []
+    for c in df.columns:
+        samples = [v.item() if hasattr(v, "item") else v for v in df[c].dropna().unique()[:6]]
+        cols_meta.append({"column": c, "dtype": str(df[c].dtype), "samples": samples})
+    valid_cols = {c["column"] for c in cols_meta}
+
+    sys_prompt = (
+        "You are a relational data query planner for tabular research datasets. "
+        "Given a natural language question and the joined table schema, return ONLY a valid JSON object with keys:\n"
+        "- filters: list of {\"column\": str, \"op\": \"==\"|\"!=\"|\">\"|\">=\"|\"<\"|\"<=\"|\"in\", \"value\": any}\n"
+        "- group_by: list of up to 2 column names from schema\n"
+        "- metric: primary numeric column name from schema or null\n"
+        "- secondary_metric: second numeric column name for scatter/correlation or null\n"
+        "- agg: \"mean\"|\"median\"|\"sum\"|\"count\"|\"min\"|\"max\"\n"
+        "- chart_type: \"box\"|\"violin\"|\"bar\"|\"line\"|\"scatter\"|\"histogram\"|\"table\"\n"
+        "- test_groups: boolean\n"
+        "- explanation: concise one-sentence explanation\n"
+        "Only reference columns present in the provided schema."
+    )
+    user_prompt = json.dumps({"question": query, "rows": len(df), "columns": cols_meta}, default=str)
+
+    try:
+        if provider == "Ollama (Local)":
+            raw = _call_ollama_json(sys_prompt, user_prompt, ollama_url, ollama_model)
+            src = f"LLM ({provider}: {ollama_model})"
+        elif provider == "Hugging Face Router":
+            raw = _call_hf_router_json(sys_prompt, user_prompt, hf_model, hf_token)
+            src = f"LLM ({provider}: {hf_model})"
+        else:
+            return _fallback_relational_plan(query, df), "Deterministic Schema Matcher"
+
+        plan = _parse_json_safely(raw)
+        plan["filters"] = [
+            f for f in (plan.get("filters") or [])
+            if isinstance(f, dict) and f.get("column") in valid_cols
+        ]
+        plan["group_by"] = [c for c in (plan.get("group_by") or []) if c in valid_cols][:2]
+        if plan.get("metric") not in valid_cols:
+            plan["metric"] = None
+        if plan.get("secondary_metric") not in valid_cols:
+            plan["secondary_metric"] = None
+        if not plan.get("explanation"):
+            plan["explanation"] = f"Relational query plan for: {query}"
+        return plan, src
+    except Exception as exc:
+        fb = _fallback_relational_plan(query, df)
+        fb["explanation"] = f"{fb['explanation']} (Fallback after LLM error: {exc})"
+        return fb, "Deterministic Fallback"
+
+
+def execute_relational_plan(plan: dict, df: pd.DataFrame):
+    if df.empty:
+        return "Joined dataset is empty.", pd.DataFrame(), pd.DataFrame(), None
+
+    work = df.copy()
+    applied = []
+    for flt in (plan.get("filters") or []):
+        col = flt.get("column")
+        op = flt.get("op", "==")
+        val = flt.get("value")
+        if col not in work.columns or val is None:
+            continue
+        if op == "==":
+            work = work[work[col] == val]
+            applied.append(f"{col} == {val}")
+        elif op == "!=":
+            work = work[work[col] != val]
+            applied.append(f"{col} != {val}")
+        elif op == ">":
+            work = work[work[col] > val]
+            applied.append(f"{col} > {val}")
+        elif op == ">=":
+            work = work[work[col] >= val]
+            applied.append(f"{col} >= {val}")
+        elif op == "<":
+            work = work[work[col] < val]
+            applied.append(f"{col} < {val}")
+        elif op == "<=":
+            work = work[work[col] <= val]
+            applied.append(f"{col} <= {val}")
+        elif op == "in" and isinstance(val, (list, tuple, set)):
+            work = work[work[col].isin(list(val))]
+            applied.append(f"{col} in {list(val)}")
+
+    filter_tag = f" [{', '.join(applied)}]" if applied else " [All joined rows]"
+    if work.empty:
+        return f"{plan.get('explanation', '')}{filter_tag} — 0 rows matched.", pd.DataFrame(), pd.DataFrame(), None
+
+    metric = plan.get("metric")
+    sec_metric = plan.get("secondary_metric")
+    group_by = plan.get("group_by") or []
+    agg = plan.get("agg") if plan.get("agg") in ("mean", "median", "sum", "count", "min", "max") else "mean"
+    chart_type = plan.get("chart_type") or "box"
+    test_groups = bool(plan.get("test_groups", True))
+
+    if (chart_type == "scatter" or sec_metric) and metric and sec_metric:
+        color_col = "group" if "group" in work.columns else None
+        clean = work[[metric, sec_metric] + ([color_col] if color_col else [])].dropna()
+        if len(clean) >= 2:
+            r_val, p_val = stats.pearsonr(clean[metric], clean[sec_metric])
+            rho_val, rho_p = stats.spearmanr(clean[metric], clean[sec_metric])
+            fig = px.scatter(
+                clean,
+                x=metric,
+                y=sec_metric,
+                color=color_col,
+                title=f"{sec_metric} vs. {metric} (r = {r_val:.3f}, ρ = {rho_val:.3f}){filter_tag}",
+                template="plotly_dark",
+            )
+            fig.update_layout(height=450)
+            tbl = pd.DataFrame([{
+                "x": metric,
+                "y": sec_metric,
+                "n": len(clean),
+                "pearson_r": round(float(r_val), 4),
+                "pearson_p": round(float(p_val), 4),
+                "spearman_rho": round(float(rho_val), 4),
+                "spearman_p": round(float(rho_p), 4),
+            }])
+            return f"{plan.get('explanation', '')}{filter_tag} — n = {len(clean)}.", tbl, pd.DataFrame(), fig
+
+    if metric and group_by:
+        clean = work[group_by + [metric]].dropna()
+        if clean.empty:
+            return f"{plan.get('explanation', '')}{filter_tag} — No valid rows for `{metric}`.", pd.DataFrame(), pd.DataFrame(), None
+
+        summary_tbl = (
+            clean.groupby(group_by, as_index=False)[metric]
+            .agg(
+                n="count",
+                mean="mean",
+                sd="std",
+                median="median",
+                q1=lambda s: np.percentile(s, 25),
+                q3=lambda s: np.percentile(s, 75),
+                min="min",
+                max="max",
+            )
+        )
+        summary_tbl["iqr"] = summary_tbl["q3"] - summary_tbl["q1"]
+
+        tests_rows = []
+        if test_groups and "group" in clean.columns:
+            other_cols = [c for c in group_by if c != "group"]
+            if other_cols:
+                by_c = other_cols[0]
+                for kv in sorted(clean[by_c].dropna().unique()):
+                    sub_k = clean[clean[by_c] == kv]
+                    ge = sub_k[sub_k["group"] == "GE"][metric].dropna()
+                    gc = sub_k[sub_k["group"] == "GC"][metric].dropna()
+                    if len(ge) > 1 and len(gc) > 1:
+                        t_s, p_t = stats.ttest_ind(ge, gc, equal_var=False)
+                        u_s, p_u = stats.mannwhitneyu(ge, gc, alternative="two-sided")
+                        tests_rows.append({
+                            by_c: kv,
+                            "n_GE": len(ge),
+                            "n_GC": len(gc),
+                            "mean_GE": float(ge.mean()),
+                            "mean_GC": float(gc.mean()),
+                            "welch_t": float(t_s),
+                            "welch_p": float(p_t),
+                            "mann_whitney_U": float(u_s),
+                            "mann_whitney_p": float(p_u),
+                        })
+            else:
+                ge = clean[clean["group"] == "GE"][metric].dropna()
+                gc = clean[clean["group"] == "GC"][metric].dropna()
+                if len(ge) > 1 and len(gc) > 1:
+                    t_s, p_t = stats.ttest_ind(ge, gc, equal_var=False)
+                    u_s, p_u = stats.mannwhitneyu(ge, gc, alternative="two-sided")
+                    tests_rows.append({
+                        "n_GE": len(ge),
+                        "n_GC": len(gc),
+                        "mean_GE": float(ge.mean()),
+                        "mean_GC": float(gc.mean()),
+                        "welch_t": float(t_s),
+                        "welch_p": float(p_t),
+                        "mann_whitney_U": float(u_s),
+                        "mann_whitney_p": float(p_u),
+                    })
+
+        tests_tbl = pd.DataFrame(tests_rows).round(4) if tests_rows else pd.DataFrame()
+
+        p_df = clean.copy()
+        if len(group_by) >= 2:
+            c1, c2 = group_by[0], group_by[1]
+            x_col = c2 if c2 in ("match_number", "day", "window") and c1 != c2 else c1
+            color_col = c1 if x_col != c1 else c2
+        else:
+            x_col = group_by[0]
+            color_col = group_by[0]
+
+        p_df[x_col] = p_df[x_col].astype(str)
+        if color_col:
+            p_df[color_col] = p_df[color_col].astype(str)
+
+        title = f"{metric} by {' × '.join(group_by)}{filter_tag}"
+        if chart_type == "violin":
+            fig = px.violin(p_df, x=x_col, y=metric, color=color_col, box=True, points="all", title=title, template="plotly_dark")
+            fig.update_layout(violinmode="group" if color_col != x_col else "overlay", height=450)
+        elif chart_type == "bar":
+            agg_df = p_df.groupby([x_col] + ([color_col] if color_col and color_col != x_col else []), as_index=False)[metric].agg(agg)
+            fig = px.bar(agg_df, x=x_col, y=metric, color=color_col, barmode="group", title=title, template="plotly_dark")
+            fig.update_layout(height=450)
+        elif chart_type == "line":
+            agg_df = p_df.groupby([x_col] + ([color_col] if color_col and color_col != x_col else []), as_index=False)[metric].agg(agg)
+            fig = px.line(agg_df, x=x_col, y=metric, color=color_col if color_col != x_col else None, markers=True, title=title, template="plotly_dark")
+            fig.update_layout(height=450)
+        else:
+            fig = px.box(p_df, x=x_col, y=metric, color=color_col, points="all", title=title, template="plotly_dark")
+            if color_col and color_col != x_col:
+                fig.update_layout(boxmode="group")
+            fig.update_layout(height=450)
+
+        return f"{plan.get('explanation', '')}{filter_tag} — n = {len(clean)}.", summary_tbl.round(4), tests_tbl, fig
+
+    if metric:
+        color_col = "group" if "group" in work.columns and work["group"].nunique() > 1 else None
+        clean = work[[metric] + ([color_col] if color_col else [])].dropna()
+        desc = clean[metric].describe().to_frame().T.round(4)
+        fig = px.histogram(
+            clean,
+            x=metric,
+            color=color_col,
+            marginal="box",
+            barmode="overlay",
+            title=f"Distribution of {metric}{filter_tag}",
+            template="plotly_dark",
+        )
+        fig.update_layout(height=450)
+        return f"{plan.get('explanation', '')}{filter_tag} — n = {len(clean)}.", desc, pd.DataFrame(), fig
+
+    if group_by:
+        if len(group_by) >= 2:
+            c1, c2 = group_by[0], group_by[1]
+            ct = pd.crosstab(work[c1], work[c2], margins=True, margins_name="Total").reset_index()
+            p_df = work.groupby([c1, c2], as_index=False).size().rename(columns={"size": "count"})
+            p_df[c1] = p_df[c1].astype(str)
+            p_df[c2] = p_df[c2].astype(str)
+            fig = px.bar(p_df, x=c1, y="count", color=c2, barmode="group", title=f"Counts by {c1} and {c2}{filter_tag}", template="plotly_dark")
+            fig.update_layout(height=450)
+            return f"{plan.get('explanation', '')}{filter_tag}.", ct, pd.DataFrame(), fig
+        c1 = group_by[0]
+        vc = work[c1].value_counts(dropna=False).reset_index()
+        vc.columns = [c1, "count"]
+        p_df = vc.copy()
+        p_df[c1] = p_df[c1].astype(str)
+        fig = px.bar(p_df, x=c1, y="count", color=c1, title=f"Counts by {c1}{filter_tag}", template="plotly_dark")
+        fig.update_layout(height=450)
+        return f"{plan.get('explanation', '')}{filter_tag}.", vc, pd.DataFrame(), fig
+
+    preview_cols = [c for c in ["id_study", "group", "day", "match_number", "hit_rate", "reaction_time_mean", "age", "sex"] if c in work.columns]
+    if not preview_cols:
+        preview_cols = list(work.columns)[:8]
+    return f"{plan.get('explanation', '')}{filter_tag} — Showing {len(work):,} rows.", work[preview_cols].head(25), pd.DataFrame(), None
+
+
+def _select_rel_preset(text: str):
+    st.session_state["rel_nl_input"] = text
+    st.session_state["rel_nl_submitted"] = text
+
+
+def render_relational_llm_page(data_dir: str, loaded_data: dict):
+    """Renders the dedicated Relational LLM & Multi-Table Join explorer on its own page."""
+    nav_c1, nav_c2, nav_c3 = st.columns([1.2, 3.3, 1.2])
+    with nav_c1:
+        st.link_button("⬅️ Back to ER Model", url=f"?page=er_model&dir={quote(data_dir)}", use_container_width=True)
+    with nav_c2:
+        st.markdown("## 🤖 Relational LLM — Multi-Table Joins & Natural Language")
+    with nav_c3:
+        st.link_button("📊 Analyze data", url=f"?page=analyze_data&dir={quote(data_dir)}", use_container_width=True)
+
+    st.caption(
+        "Load additional `.xlsx`/`.csv` tables, configure relational joins dynamically, and query the joined dataset in natural language "
+        "using an LLM query planner (Ollama / Hugging Face Router / deterministic fallback) paired with deterministic Python statistics & Plotly charts."
+    )
+
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("Relational LLM Backend")
+    llm_provider = st.sidebar.selectbox(
+        "Planner backend:",
+        options=["Ollama (Local)", "Hugging Face Router", "Deterministic Matcher"],
+        index=0,
+        key="rel_llm_provider",
+    )
+    ollama_url = "http://localhost:11434"
+    ollama_model = "llama3.2:1b"
+    hf_model = "meta-llama/Llama-3.3-70B-Instruct"
+    hf_token = os.getenv("HF_TOKEN", "")
+
+    if llm_provider == "Ollama (Local)":
+        ollama_url = st.sidebar.text_input("Ollama URL", value="http://localhost:11434", key="rel_ollama_url")
+        ollama_model = st.sidebar.text_input("Ollama model", value="llama3.2:1b", key="rel_ollama_model")
+    elif llm_provider == "Hugging Face Router":
+        hf_model = st.sidebar.text_input("HF model", value="meta-llama/Llama-3.3-70B-Instruct", key="rel_hf_model")
+        hf_token = st.sidebar.text_input("HF Token", value=hf_token, type="password", key="rel_hf_token")
+
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("Additional Files (.xlsx / .csv)")
+    extra_paths_raw = st.sidebar.text_area(
+        "Extra file paths (one per line):",
+        value="",
+        height=75,
+        key="rel_extra_paths",
+        placeholder="e.g.\ncustom_scores.csv\nextra_metrics.xlsx",
+    )
+    uploaded_extra = st.sidebar.file_uploader(
+        "Upload extra .xlsx / .csv files:",
+        type=["xlsx", "xls", "csv"],
+        accept_multiple_files=True,
+        key="rel_uploaded_files",
+    )
+
+    all_tables: dict[str, dict[str, pd.DataFrame]] = {
+        k: v["sheets"] for k, v in loaded_data.items() if v["xlsx_exists"]
+    }
+    all_tables.update(_load_extra_relational_tables(extra_paths_raw, uploaded_extra))
+
+    if not all_tables:
+        st.warning("No tables available to join or query.")
+        return
+
+    table_names = list(all_tables.keys())
+
+    st.sidebar.markdown("---")
+    st.sidebar.subheader("Relational Joins")
+    base_table = st.sidebar.selectbox(
+        "Base table:",
+        options=table_names,
+        index=table_names.index("03_matches") if "03_matches" in table_names else 0,
+        key="rel_base_table",
+    )
+
+    if "rel_join_rules" not in st.session_state:
+        st.session_state["rel_join_rules"] = [
+            {
+                "enabled": True,
+                "right_table": "01_participants",
+                "left_key": "id_study",
+                "right_key": "id_study",
+                "how": "left",
+            }
+        ]
+
+    base_pref = ENTITY_CONFIG.get(base_table, {}).get("data_sheet")
+    base_df_sample = all_tables[base_table][_default_sheet_for_df_dict(all_tables[base_table], base_pref)]
+    base_cols = list(base_df_sample.columns)
+
+    for idx, rule in enumerate(st.session_state["rel_join_rules"]):
+        with st.sidebar.expander(f"Join #{idx + 1}: {rule.get('right_table', '—')}", expanded=(idx == 0)):
+            rule["enabled"] = st.checkbox("Active", value=rule.get("enabled", True), key=f"rel_j_en_{idx}")
+            other_t = [t for t in table_names if t != base_table]
+            if not other_t:
+                st.caption("Load another table to join.")
+                continue
+            r_idx = other_t.index(rule["right_table"]) if rule.get("right_table") in other_t else 0
+            rule["right_table"] = st.selectbox("Related table", options=other_t, index=r_idx, key=f"rel_j_rt_{idx}")
+            r_pref = ENTITY_CONFIG.get(rule["right_table"], {}).get("data_sheet")
+            r_cols = list(all_tables[rule["right_table"]][_default_sheet_for_df_dict(all_tables[rule["right_table"]], r_pref)].columns)
+            rule["left_key"] = st.selectbox(
+                f"{base_table} key",
+                options=base_cols,
+                index=base_cols.index(rule["left_key"]) if rule.get("left_key") in base_cols else 0,
+                key=f"rel_j_lk_{idx}",
+            )
+            rule["right_key"] = st.selectbox(
+                f"{rule['right_table']} key",
+                options=r_cols,
+                index=r_cols.index(rule["right_key"]) if rule.get("right_key") in r_cols else 0,
+                key=f"rel_j_rk_{idx}",
+            )
+            rule["how"] = st.selectbox(
+                "Join type",
+                options=["left", "inner", "outer"],
+                index=["left", "inner", "outer"].index(rule.get("how", "left")),
+                key=f"rel_j_how_{idx}",
+            )
+
+    jc1, jc2 = st.sidebar.columns(2)
+    if jc1.button("+ Add Join", use_container_width=True, key="rel_add_join"):
+        cands = [t for t in table_names if t != base_table]
+        if cands:
+            rt = cands[0]
+            r_pref = ENTITY_CONFIG.get(rt, {}).get("data_sheet")
+            rc = list(all_tables[rt][_default_sheet_for_df_dict(all_tables[rt], r_pref)].columns)
+            common = [c for c in base_cols if c in rc]
+            k = common[0] if common else base_cols[0]
+            st.session_state["rel_join_rules"].append({"enabled": True, "right_table": rt, "left_key": k, "right_key": k, "how": "left"})
+            st.rerun()
+    if jc2.button("Clear Joins", use_container_width=True, key="rel_clear_joins"):
+        st.session_state["rel_join_rules"] = []
+        st.rerun()
+
+    joined_df, join_logs = _execute_relational_joins(all_tables, base_table, st.session_state["rel_join_rules"])
+
+    st.markdown("### Ask in Natural Language Across Joined Tables")
+    presets = [
+        "Compare hit_rate on day 1 by group and match_number",
+        "Compare hit_rate on day 2 by match_number",
+        "Compare sparc_bilateral by group",
+        "Correlation between hit_rate and reaction_time_mean",
+        "Compare sus by group",
+    ]
+    if "rel_nl_input" not in st.session_state:
+        st.session_state["rel_nl_input"] = presets[0]
+    if "rel_nl_submitted" not in st.session_state:
+        st.session_state["rel_nl_submitted"] = presets[0]
+
+    p_cols = st.columns(len(presets))
+    for i, pq in enumerate(presets):
+        p_cols[i].button(pq, key=f"rel_preset_{i}", use_container_width=True, on_click=_select_rel_preset, args=(pq,))
+
+    in_c, btn_c = st.columns([4.0, 1.0])
+    with in_c:
+        typed = st.text_input("Natural language relational query:", key="rel_nl_input", label_visibility="collapsed")
+    with btn_c:
+        clicked = st.button("🚀 Run Query", type="primary", use_container_width=True, key="rel_run_btn")
+
+    if clicked or typed != st.session_state["rel_nl_submitted"]:
+        st.session_state["rel_nl_submitted"] = typed
+
+    active_q = st.session_state["rel_nl_submitted"].strip()
+    if active_q:
+        plan, src_label = plan_relational_query(
+            query=active_q,
+            df=joined_df,
+            provider=llm_provider,
+            ollama_url=ollama_url,
+            ollama_model=ollama_model,
+            hf_model=hf_model,
+            hf_token=hf_token,
+        )
+        msg, tbl, tests_tbl, fig = execute_relational_plan(plan, joined_df)
+        st.info(f"**{src_label}:** {msg}")
+
+        with st.expander("🧩 Relational Query Plan (JSON)", expanded=False):
+            st.json(plan)
+
+        if fig is not None:
+            digest = hashlib.sha256(f"{active_q}|{json.dumps(plan, sort_keys=True, default=str)}|{joined_df.shape}".encode("utf-8")).hexdigest()[:12]
+            st.plotly_chart(fig, use_container_width=True, key=f"rel_chart_{digest}")
+
+        if tbl is not None and not tbl.empty:
+            st.dataframe(tbl, use_container_width=True, hide_index=True)
+
+        if tests_tbl is not None and not tests_tbl.empty:
+            st.markdown("#### Pairwise Group Tests (GE vs. GC)")
+            st.dataframe(tests_tbl, use_container_width=True, hide_index=True)
+
+    with st.expander("🔗 Join Execution Log & Joined Table Preview", expanded=False):
+        for line in join_logs:
+            st.write(f"- {line}")
+        st.caption(f"Joined shape: {joined_df.shape[0]:,} rows × {joined_df.shape[1]} columns")
+        st.dataframe(joined_df.head(100), use_container_width=True, hide_index=True)
+
+
+# ---------------------------------------------------------------------------
 # View 1: Google Sheets-Style "Analyze Data" Page
 # ---------------------------------------------------------------------------
 def render_analyze_data_page(data_dir: str, loaded_data: dict):
@@ -1811,12 +2517,14 @@ def render_analyze_data_page(data_dir: str, loaded_data: dict):
     active_tables = st.session_state["working_tables"]
     available_entities = list(active_tables.keys())
 
-    nav_col1, nav_col2, nav_col3 = st.columns([1.2, 3.2, 1.2])
+    nav_col1, nav_col2, nav_col3, nav_col4 = st.columns([1.1, 2.5, 1.05, 1.05])
     with nav_col1:
         st.link_button("⬅️ Back to ER Model", url=f"?page=er_model&dir={quote(data_dir)}", use_container_width=True)
     with nav_col2:
         st.markdown("## 📊 Analyze Data — Dynamic Multi-Table Explorer")
     with nav_col3:
+        st.link_button("Relational LLM", url=f"?page=relational_llm&dir={quote(data_dir)}", use_container_width=True)
+    with nav_col4:
         if st.button("🔄 Reload from .xlsx", use_container_width=True, help="Discard in-memory edits and re-read Excel files from disk."):
             st.cache_data.clear()
             st.session_state.pop("analyzer_sig", None)
@@ -2073,14 +2781,14 @@ def render_er_model_page(data_dir: str, loaded_data: dict):
     if selected_from_radio != st.session_state["selected_entity"]:
         st.session_state["selected_entity"] = selected_from_radio
 
-    head_col, action_col = st.columns([3.5, 1.2])
+    head_col, action_col1, action_col2 = st.columns([3.0, 1.0, 1.0])
     with head_col:
         st.title("OpenHeal TEA — Interactive Entity-Relationship Explorer")
         st.caption(
             "Click any entity node in the diagram (or select from the sidebar) to inspect its Markdown documentation, "
             "variable codebook, live Excel records, or convert the ER model into a FAIR Knowledge Graph."
         )
-    with action_col:
+    with action_col1:
         st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
         st.link_button(
             "📊 Analyze data",
@@ -2088,6 +2796,14 @@ def render_er_model_page(data_dir: str, loaded_data: dict):
             type="primary",
             use_container_width=True,
             help="Opens a new webpage with live, dynamic data analysis across all tables.",
+        )
+    with action_col2:
+        st.markdown("<div style='height: 18px;'></div>", unsafe_allow_html=True)
+        st.link_button(
+            "Relational LLM",
+            url=f"?page=relational_llm&dir={quote(data_dir)}",
+            use_container_width=True,
+            help="Opens a new webpage with multi-table relational joins and LLM-backed natural language querying.",
         )
 
     kpi_cols = st.columns(5)
@@ -2193,7 +2909,6 @@ def render_er_model_page(data_dir: str, loaded_data: dict):
             integrity_df = compute_referential_integrity(loaded_data)
             st.dataframe(integrity_df, use_container_width=True, hide_index=True)
 
-        # FAIR Knowledge Graph Converter, Schema Plotter & Natural Language Query Studio
         render_fair_kg_modal_or_section(data_dir, loaded_data)
 
     with col_doc:
@@ -2315,6 +3030,8 @@ def main():
 
     if active_page == "analyze_data":
         render_analyze_data_page(data_dir, loaded_data)
+    elif active_page == "relational_llm":
+        render_relational_llm_page(data_dir, loaded_data)
     else:
         render_er_model_page(data_dir, loaded_data)
 
